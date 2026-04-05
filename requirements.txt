@@ -3,3 +3,7 @@ yfinance
 kiteconnect
 pandas
 requests
+scikit-learn
+requests
+NewsAPI
+numpy
