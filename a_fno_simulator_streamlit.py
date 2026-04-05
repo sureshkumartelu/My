@@ -1,108 +1,148 @@
-
 import streamlit as st
-import configparser
+from kiteconnect import KiteConnect
 import os
-import yfinance as yf
-import numpy as np
+import configparser
+import csv
+from datetime import datetime
+
+# Import your custom helper modules
 from fetch_vix import fetch_nse_vix
 from fetch_news_sentiment import fetch_news_sentiment
 from fetch_market_regime import fetch_nifty_history, detect_market_regime
 
-def get_vix_percentiles(config):
+CSV_FILE = "fno_strategy_history.csv"
+FIELDS = ["date", "day_of_week", "vix", "market_regime", "geo_political_risk", "news_sentiment", "chosen_strategy", "strategy_outcome", "notes"]
+
+# --- 1. SETUP & CONFIG ---
+st.set_page_config(page_title="FnO Strategy Logger", page_icon="📈")
+st.title("📈 FnO Strategy Daily Logger")
+
+config = configparser.ConfigParser(interpolation=None)
+current_dir = os.path.dirname(os.path.abspath(__file__))
+config_path = os.path.join(current_dir, "a_config.ini")
+config.read(config_path)
+
+api_key = config.get("ZERODHA", "api_key", fallback=None)
+api_secret = config.get("ZERODHA", "api_secret", fallback=None)
+
+if not api_key or not api_secret:
+    st.error("Missing Zerodha API Key or Secret in config.")
+    st.stop()
+
+kite = KiteConnect(api_key=api_key)
+
+# --- 2. CAPTURE LOGIN TOKEN FROM URL ---
+# Streamlit catches the redirect from Zerodha here
+if "request_token" in st.query_params:
+    request_token = st.query_params["request_token"]
     try:
-        vix_section = "VIX_DYNAMIC_THRESHOLDS"
-        percentile_high = float(config.get(vix_section, "percentile_high", fallback=80))
-        percentile_low = float(config.get(vix_section, "percentile_low", fallback=20))
-        window_days = int(config.get(vix_section, "window_days", fallback=30))
-        vix = yf.Ticker("^INDIAVIX")
-        hist = vix.history(period=f"{window_days+5}d")
-        if not hist.empty:
-            vix_values = hist["Close"].dropna().values[-window_days:]
-            vix_high = float(np.percentile(vix_values, percentile_high))
-            vix_low = float(np.percentile(vix_values, percentile_low))
-            return vix_high, vix_low, vix_values
+        data = kite.generate_session(request_token, api_secret=api_secret)
+        # Save token to Streamlit's live memory
+        st.session_state["access_token"] = data["access_token"]
+        # Clear the web address
+        st.query_params.clear()
+        # Force the page to refresh instantly
+        st.rerun() 
     except Exception as e:
-        st.error(f"Error fetching VIX percentiles: {e}")
-    return 18, 13, []
+        st.error(f"❌ Login failed: {e}")
 
-def fetch_geo_political_risk(api_key):
-    try:
-        keywords = "India conflict OR war OR election OR crisis OR border OR protest OR terror OR strike OR violence"
-        count = fetch_news_sentiment(api_key, query=keywords)
-        if count is None:
-            return "unknown"
-        if count < 5:
-            return "low"
-        elif count < 15:
-            return "medium"
-        else:
-            return "high"
-    except Exception as e:
-        st.error(f"Error fetching geo-political risk: {e}")
-        return "unknown"
+# --- 3. THE GATEKEEPER (LOGGED OUT VIEW) ---
+# If there is no token in memory, show the button and STOP the script
+if "access_token" not in st.session_state:
+    st.warning("You need to log in to Zerodha to fetch P&L data and run the logger.")
+    login_url = kite.login_url()
+    st.link_button("🔗 Click Here to Login to Kite", login_url)
+    
+    st.stop() # This is the magic command! Nothing below this line runs until you log in.
 
-def suggest_strategy(vix, vix_high, vix_low, market_regime, geo_political_risk):
-    if vix is None or market_regime == "unknown":
-        return "Straddle"
-    if geo_political_risk == "high":
-        return "Iron Condor"
-    if vix > vix_high:
-        if market_regime.startswith("trending"):
-            return "Strangle"
-        else:
-            return "Iron Fly"
-    elif vix < vix_low:
-        return "Covered Call"
-    elif market_regime == "sideways":
-        return "Iron Fly"
-    elif market_regime == "volatile":
-        return "Strangle"
-    else:
-        return "Straddle"
+# ==========================================
+# --- 4. MAIN DASHBOARD (LOGGED IN VIEW) ---
+# ==========================================
 
-def main():
-    st.title("FnO Strategy Suggester (Streamlit)")
-    config = configparser.ConfigParser()
-    config_path = os.path.join(os.path.dirname(__file__), 'a_config.ini')
-    config.read(config_path)
+# If the code makes it down here, it means you successfully logged in!
+kite.set_access_token(st.session_state["access_token"])
+st.success("🟢 Logged into Zerodha successfully!")
 
-    # VIX percentiles
-    vix_high, vix_low, vix_values = get_vix_percentiles(config)
-    st.write(f"VIX {len(vix_values)}d values: {vix_values}")
-    st.write(f"High threshold: {vix_high:.2f}, Low threshold: {vix_low:.2f}")
+with st.spinner("Fetching market data..."):
+    # 1. Fetch VIX
+    vix = fetch_nse_vix()
+    st.metric(label="India VIX", value=vix)
 
-    # User input or fetch for VIX
-    vix = st.number_input("Today's VIX", value=float(vix_values[-1]) if len(vix_values) else 15.0)
-
-    # News API key
+    # 2. Fetch News & Geo-Political Risk
     news_api_key = config.get("NEWS_API", "news_api_key", fallback=None)
     if not news_api_key:
-        st.warning("News API key not found in config. Please add it under [NEWS_API] section.")
-        news_sentiment = None
-        geo_political_risk = "unknown"
-    else:
-        if st.button("Fetch News Sentiment"):
-            news_sentiment = fetch_news_sentiment(news_api_key)
-            st.write(f"News sentiment (article count): {news_sentiment}")
-        else:
-            news_sentiment = st.number_input("News Sentiment (article count)", min_value=0, value=10)
-        if st.button("Fetch Geo-Political Risk"):
-            geo_political_risk = fetch_geo_political_risk(news_api_key)
-            st.write(f"Geo-political risk: {geo_political_risk}")
-        else:
-            geo_political_risk = st.selectbox("Geo-Political Risk", ["low", "medium", "high", "unknown"], index=0)
+        st.error("News API key not found in config.")
+        st.stop()
 
-    # Market regime
-    if st.button("Detect Market Regime"):
-        df = fetch_nifty_history(days=20)
-        market_regime = detect_market_regime(df)
-        st.write(f"Detected market regime: {market_regime}")
-    else:
-        market_regime = st.selectbox("Market Regime", ["sideways", "trending_up", "trending_down", "volatile", "unknown"], index=0)
+    news_sentiment = fetch_news_sentiment(news_api_key)
+    
+    def fetch_geo_political_risk(key):
+        count = fetch_news_sentiment(key, query="India conflict OR war OR election OR crisis OR border OR protest OR terror OR strike OR violence")
+        if count is None: return "unknown"
+        if count < 5: return "low"
+        elif count < 15: return "medium"
+        else: return "high"
 
-    # Suggest strategy
-    strategy = suggest_strategy(vix, vix_high, vix_low, market_regime, geo_political_risk)
-    st.success(f"Suggested Strategy: {strategy}")
+    geo_political_risk = fetch_geo_political_risk(news_api_key)
+    
+    col1, col2 = st.columns(2)
+    col1.metric("News Sentiment (Count)", news_sentiment)
+    col2.metric("Geo-Political Risk", geo_political_risk.title())
 
-if __name__ == "__main__":
-    main()
+    # 3. Fetch Market Regime
+    df = fetch_nifty_history(days=20)
+    market_regime = detect_market_regime(df)
+    st.write(f"**Detected market regime:** {market_regime}")
+
+    # 4. Suggest Strategy
+    def suggest_strategy(v, mr, gpr):
+        if v is None or mr == "unknown": return "Straddle"
+        if gpr == "high": return "Iron Condor"
+        if v > 18:
+            return "Strangle" if mr.startswith("trending") else "Iron Fly"
+        elif v < 13: return "Covered Call"
+        elif mr == "sideways": return "Iron Fly"
+        elif mr == "volatile": return "Strangle"
+        else: return "Straddle"
+
+    chosen_strategy = suggest_strategy(vix, market_regime, geo_political_risk)
+    st.info(f"**Suggested Strategy:** {chosen_strategy}")
+
+    # 5. Fetch P&L Outcome
+    def fetch_strategy_outcome():
+        try:
+            positions = kite.positions()["day"]
+            net_pnl = 0.0
+            for pos in positions:
+                tradingsym = pos.get("tradingsymbol", "")
+                if "NIFTY" in tradingsym and ("CE" in tradingsym or "PE" in tradingsym):
+                    pnl_value = pos.get("pnl")
+                    if pnl_value is None:
+                        pnl_value = (pos.get("realised", 0.0) or 0.0) + (pos.get("unrealised", 0.0) or 0.0)
+                    net_pnl += float(pnl_value or 0.0)
+            st.metric("Net NIFTY Options P&L", f"₹ {net_pnl:.2f}")
+            return "profit" if net_pnl >= 0 else "loss"
+        except Exception as e:
+            st.error(f"Error fetching outcome: {e}")
+            return "NA"
+
+    strategy_outcome = fetch_strategy_outcome()
+
+    # 6. Logging Button
+    def log_strategy_entry(v, mr, gpr, ns, cs, so, n=""):
+        today = datetime.now().strftime("%Y-%m-%d")
+        day_of_week = datetime.now().strftime("%A")
+        row = {"date": today, "day_of_week": day_of_week, "vix": v, "market_regime": mr, "geo_political_risk": gpr, "news_sentiment": ns, "chosen_strategy": cs, "strategy_outcome": so, "notes": n}
+        
+        file_exists = os.path.isfile(CSV_FILE)
+        with open(CSV_FILE, mode="a", newline="") as file:
+            writer = csv.DictWriter(file, fieldnames=FIELDS)
+            if not file_exists: writer.writeheader()
+            writer.writerow(row)
+
+    st.divider()
+    notes = st.text_input("Optional Daily Notes:")
+    
+    if st.button("Log Entry to CSV", type="primary"):
+        log_strategy_entry(vix, market_regime, geo_political_risk, news_sentiment, chosen_strategy, strategy_outcome, notes)
+        st.success("Successfully logged to CSV!")
